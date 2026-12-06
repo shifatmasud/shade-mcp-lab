@@ -4,6 +4,29 @@ import { connectMcp, type McpSession } from './mcpClient';
 
 type Tab = 'tools' | 'resources' | 'prompts';
 
+const STORAGE_KEY_URL = 'shade-mcp-lab:url';
+const STORAGE_KEY_TOKEN = 'shade-mcp-lab:token';
+
+function readStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (value) {
+      window.localStorage.setItem(key, value);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 interface JsonSchemaProperty {
   type?: string | string[];
   default?: unknown;
@@ -63,8 +86,8 @@ function buildPromptArgsTemplate(prompt: Prompt): string {
 }
 
 export default function App() {
-  const [url, setUrl] = useState('');
-  const [token, setToken] = useState('');
+  const [url, setUrl] = useState(() => readStorage(STORAGE_KEY_URL));
+  const [token, setToken] = useState(() => readStorage(STORAGE_KEY_TOKEN));
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [session, setSession] = useState<McpSession | null>(null);
@@ -86,6 +109,14 @@ export default function App() {
 
   const sessionRef = useRef<McpSession | null>(null);
   sessionRef.current = session;
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEY_URL, url);
+  }, [url]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_KEY_TOKEN, token);
+  }, [token]);
 
   useEffect(() => {
     return () => {
