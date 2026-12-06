@@ -98,6 +98,11 @@ body,
   cursor: not-allowed;
 }
 
+.sharp-input.compact {
+  height: 36px;
+  font-size: 12px;
+}
+
 .sharp-button {
   width: 100%;
   height: 44px;
@@ -187,6 +192,32 @@ body,
   color: var(--content-2);
 }
 
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-btn {
+  padding: 4px 8px;
+  background-color: var(--surface-1);
+  border: 1px solid var(--surface-3);
+  color: var(--content-2);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.inline-btn:hover:not(:disabled) {
+  border-color: var(--content-1);
+  color: var(--content-1);
+}
+
+.inline-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .tabs-row {
   display: flex;
   border-bottom: 1px solid var(--surface-3);
@@ -224,6 +255,11 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.item-list.scrollable {
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .item-btn {
@@ -266,6 +302,18 @@ body,
   gap: 8px;
 }
 
+.runner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schema-pre {
+  max-height: 180px;
+  color: var(--content-2);
+}
+
 .sharp-textarea {
   width: 100%;
   min-height: 96px;
@@ -298,6 +346,12 @@ body,
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.sharp-pre.is-error {
+  background-color: var(--error-surface);
+  border-color: var(--error-content);
+  color: var(--error-content);
 }
 
 .empty-state {

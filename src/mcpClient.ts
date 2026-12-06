@@ -1,22 +1,29 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type {
   Tool,
   Resource,
+  ResourceTemplate,
   Prompt,
   Implementation,
 } from '@modelcontextprotocol/sdk/types.js';
 
 export type TransportKind = 'streamable-http' | 'sse';
 
-export interface McpSession {
+export interface McpCatalog {
+  tools: Tool[];
+  resources: Resource[];
+  resourceTemplates: ResourceTemplate[];
+  prompts: Prompt[];
+}
+
+export interface McpSession extends McpCatalog {
   client: Client;
   transportKind: TransportKind;
   serverInfo?: Implementation;
-  tools: Tool[];
-  resources: Resource[];
-  prompts: Prompt[];
+  refresh: () => Promise<McpCatalog>;
   disconnect: () => Promise<void>;
 }
 
@@ -47,6 +54,23 @@ function parseServerUrl(rawUrl: string): URL {
   return parsed;
 }
 
+function isLocalhost(url: URL): boolean {
+  const h = url.hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+function createRelayFetch(): FetchLike {
+  return (input, init) => {
+    const targetUrl =
+      typeof input === 'string' ? input : input.href;
+
+    const relayUrl = new URL('/api/mcp', window.location.origin);
+    relayUrl.searchParams.set('url', targetUrl);
+
+    return fetch(relayUrl.toString(), init);
+  };
+}
+
 async function safeList<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   try {
     return await fn();
@@ -55,12 +79,29 @@ async function safeList<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+async function fetchCatalog(client: Client): Promise<McpCatalog> {
+  const [toolsRes, resourcesRes, templatesRes, promptsRes] = await Promise.all([
+    safeList(() => client.listTools(), { tools: [] }),
+    safeList(() => client.listResources(), { resources: [] }),
+    safeList(() => client.listResourceTemplates(), { resourceTemplates: [] }),
+    safeList(() => client.listPrompts(), { prompts: [] }),
+  ]);
+
+  return {
+    tools: toolsRes.tools ?? [],
+    resources: resourcesRes.resources ?? [],
+    resourceTemplates: templatesRes.resourceTemplates ?? [],
+    prompts: promptsRes.prompts ?? [],
+  };
+}
+
 export async function connectMcp(
   rawUrl: string,
   bearerToken: string
 ): Promise<McpSession> {
   const url = parseServerUrl(rawUrl);
   const requestInit = buildRequestInit(bearerToken);
+  const customFetch = isLocalhost(url) ? undefined : createRelayFetch();
 
   const clientInfo = {
     name: 'shade-mcp-lab',
@@ -72,6 +113,8 @@ export async function connectMcp(
 
   const streamableTransport = new StreamableHTTPClientTransport(url, {
     requestInit,
+    fetch: customFetch,
+    redirectPolicy: 'follow',
   });
 
   try {
@@ -79,7 +122,6 @@ export async function connectMcp(
   } catch (streamableError) {
     await client.close().catch(() => {});
 
-    // Fall back to legacy SSE transport if Streamable HTTP fails (unless 401 auth failure)
     const msg =
       streamableError instanceof Error
         ? streamableError.message
@@ -90,7 +132,12 @@ export async function connectMcp(
 
     client = new Client(clientInfo, { capabilities: {} });
     transportKind = 'sse';
-    const sseTransport = new SSEClientTransport(url, { requestInit });
+    const sseTransport = new SSEClientTransport(url, {
+      requestInit,
+      fetch: customFetch,
+      eventSourceInit: customFetch ? { fetch: customFetch } : undefined,
+      redirectPolicy: 'follow',
+    });
 
     try {
       await client.connect(sseTransport);
@@ -105,20 +152,14 @@ export async function connectMcp(
   }
 
   const serverInfo = client.getServerVersion();
-
-  const [toolsRes, resourcesRes, promptsRes] = await Promise.all([
-    safeList(() => client.listTools(), { tools: [] }),
-    safeList(() => client.listResources(), { resources: [] }),
-    safeList(() => client.listPrompts(), { prompts: [] }),
-  ]);
+  const catalog = await fetchCatalog(client);
 
   return {
     client,
     transportKind,
     serverInfo,
-    tools: toolsRes.tools ?? [],
-    resources: resourcesRes.resources ?? [],
-    prompts: promptsRes.prompts ?? [],
+    ...catalog,
+    refresh: () => fetchCatalog(client),
     disconnect: async () => {
       await client.close().catch(() => {});
     },

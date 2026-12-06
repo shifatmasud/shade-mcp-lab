@@ -1,20 +1,63 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import type { Tool, Resource, Prompt } from '@modelcontextprotocol/sdk/types.js';
 import { connectMcp, type McpSession } from './mcpClient';
 
 type Tab = 'tools' | 'resources' | 'prompts';
 
+interface JsonSchemaProperty {
+  type?: string | string[];
+  default?: unknown;
+  enum?: unknown[];
+  description?: string;
+}
+
+interface ToolInputSchema {
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+}
+
+function defaultValueForSchema(prop: JsonSchemaProperty): unknown {
+  if (prop.default !== undefined) return prop.default;
+  if (Array.isArray(prop.enum) && prop.enum.length > 0) return prop.enum[0];
+  const t = Array.isArray(prop.type) ? prop.type[0] : prop.type;
+  switch (t) {
+    case 'number':
+    case 'integer':
+      return 0;
+    case 'boolean':
+      return false;
+    case 'array':
+      return [];
+    case 'object':
+      return {};
+    default:
+      return '';
+  }
+}
+
 function buildArgsTemplate(tool: Tool): string {
-  const schema = tool.inputSchema as
-    | { properties?: Record<string, unknown> }
-    | undefined;
+  const schema = tool.inputSchema as ToolInputSchema | undefined;
   const props = schema?.properties;
   if (!props || Object.keys(props).length === 0) {
     return '{}';
   }
+  const required = new Set(schema?.required ?? []);
+  const template: Record<string, unknown> = {};
+  const keys = Object.keys(props);
+  const keysToInclude = required.size > 0 ? keys.filter((k) => required.has(k)) : keys;
+  for (const key of keysToInclude) {
+    template[key] = defaultValueForSchema(props[key] ?? {});
+  }
+  return JSON.stringify(template, null, 2);
+}
+
+function buildPromptArgsTemplate(prompt: Prompt): string {
+  if (!prompt.arguments || prompt.arguments.length === 0) {
+    return '{}';
+  }
   const template: Record<string, string> = {};
-  for (const key of Object.keys(props)) {
-    template[key] = '';
+  for (const arg of prompt.arguments) {
+    template[arg.name] = '';
   }
   return JSON.stringify(template, null, 2);
 }
@@ -27,10 +70,19 @@ export default function App() {
   const [session, setSession] = useState<McpSession | null>(null);
 
   const [activeTab, setActiveTab] = useState<Tab>('tools');
+  const [toolFilter, setToolFilter] = useState('');
   const [selectedTool, setSelectedTool] = useState<Tool | null>(null);
   const [toolArgs, setToolArgs] = useState('{}');
+  const [showSchema, setShowSchema] = useState(false);
+
+  const [selectedPrompt, setSelectedPrompt] = useState<Prompt | null>(null);
+  const [promptArgs, setPromptArgs] = useState('{}');
+  const [customResourceUri, setCustomResourceUri] = useState('');
+
   const [running, setRunning] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [output, setOutput] = useState<string | null>(null);
+  const [outputIsError, setOutputIsError] = useState(false);
 
   const sessionRef = useRef<McpSession | null>(null);
   sessionRef.current = session;
@@ -41,6 +93,17 @@ export default function App() {
     };
   }, []);
 
+  const filteredTools = useMemo(() => {
+    if (!session) return [];
+    const q = toolFilter.trim().toLowerCase();
+    if (!q) return session.tools;
+    return session.tools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.description ?? '').toLowerCase().includes(q)
+    );
+  }, [session, toolFilter]);
+
   async function handleConnect(e: React.FormEvent) {
     e.preventDefault();
     if (connecting) return;
@@ -49,22 +112,32 @@ export default function App() {
       await session.disconnect();
       setSession(null);
       setSelectedTool(null);
+      setSelectedPrompt(null);
+      setToolFilter('');
+      setCustomResourceUri('');
       setOutput(null);
+      setOutputIsError(false);
       setError(null);
       return;
     }
 
     setError(null);
     setOutput(null);
+    setOutputIsError(false);
     setConnecting(true);
 
     try {
       const nextSession = await connectMcp(url, token);
       setSession(nextSession);
       setActiveTab('tools');
+      setToolFilter('');
       const firstTool = nextSession.tools[0] ?? null;
       setSelectedTool(firstTool);
       setToolArgs(firstTool ? buildArgsTemplate(firstTool) : '{}');
+      setShowSchema(false);
+      const firstPrompt = nextSession.prompts[0] ?? null;
+      setSelectedPrompt(firstPrompt);
+      setPromptArgs(firstPrompt ? buildPromptArgsTemplate(firstPrompt) : '{}');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -72,16 +145,40 @@ export default function App() {
     }
   }
 
+  async function handleRefresh() {
+    if (!session || refreshing) return;
+    setRefreshing(true);
+    setError(null);
+    try {
+      const updated = await session.refresh();
+      setSession({ ...session, ...updated });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
   function handleSelectTool(tool: Tool) {
     setSelectedTool(tool);
     setToolArgs(buildArgsTemplate(tool));
     setOutput(null);
+    setOutputIsError(false);
+    setError(null);
+  }
+
+  function handleSelectPrompt(prompt: Prompt) {
+    setSelectedPrompt(prompt);
+    setPromptArgs(buildPromptArgsTemplate(prompt));
+    setOutput(null);
+    setOutputIsError(false);
     setError(null);
   }
 
   async function handleCallTool() {
     if (!session || !selectedTool || running) return;
     setError(null);
+    setOutputIsError(false);
     setRunning(true);
     try {
       const parsedArgs = toolArgs.trim() ? JSON.parse(toolArgs) : {};
@@ -89,6 +186,7 @@ export default function App() {
         name: selectedTool.name,
         arguments: parsedArgs,
       });
+      setOutputIsError(Boolean((result as { isError?: boolean }).isError));
       setOutput(JSON.stringify(result, null, 2));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -97,12 +195,13 @@ export default function App() {
     }
   }
 
-  async function handleReadResource(resource: Resource) {
-    if (!session || running) return;
+  async function handleReadResource(uri: string) {
+    if (!session || !uri.trim() || running) return;
     setError(null);
+    setOutputIsError(false);
     setRunning(true);
     try {
-      const result = await session.client.readResource({ uri: resource.uri });
+      const result = await session.client.readResource({ uri: uri.trim() });
       setOutput(JSON.stringify(result, null, 2));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -111,12 +210,17 @@ export default function App() {
     }
   }
 
-  async function handleGetPrompt(prompt: Prompt) {
-    if (!session || running) return;
+  async function handleGetPrompt() {
+    if (!session || !selectedPrompt || running) return;
     setError(null);
+    setOutputIsError(false);
     setRunning(true);
     try {
-      const result = await session.client.getPrompt({ name: prompt.name });
+      const parsed = promptArgs.trim() ? JSON.parse(promptArgs) : undefined;
+      const result = await session.client.getPrompt({
+        name: selectedPrompt.name,
+        arguments: parsed,
+      });
       setOutput(JSON.stringify(result, null, 2));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -175,7 +279,17 @@ export default function App() {
                 ? ` v${session.serverInfo.version}`
                 : ''}
             </span>
-            <span className="session-meta">{session.transportKind}</span>
+            <div className="session-actions">
+              <span className="session-meta">{session.transportKind}</span>
+              <button
+                type="button"
+                className="inline-btn"
+                disabled={refreshing}
+                onClick={handleRefresh}
+              >
+                {refreshing ? '...' : 'Refresh'}
+              </button>
+            </div>
           </div>
 
           <div className="tabs-row" role="tablist">
@@ -187,6 +301,7 @@ export default function App() {
               onClick={() => {
                 setActiveTab('tools');
                 setOutput(null);
+                setOutputIsError(false);
               }}
             >
               TOOLS ({session.tools.length})
@@ -199,9 +314,10 @@ export default function App() {
               onClick={() => {
                 setActiveTab('resources');
                 setOutput(null);
+                setOutputIsError(false);
               }}
             >
-              RESOURCES ({session.resources.length})
+              RESOURCES ({session.resources.length + session.resourceTemplates.length})
             </button>
             <button
               type="button"
@@ -211,6 +327,7 @@ export default function App() {
               onClick={() => {
                 setActiveTab('prompts');
                 setOutput(null);
+                setOutputIsError(false);
               }}
             >
               PROMPTS ({session.prompts.length})
@@ -220,11 +337,23 @@ export default function App() {
           <div className="tab-body">
             {activeTab === 'tools' && (
               <>
-                {session.tools.length === 0 ? (
-                  <div className="empty-state">No tools exposed.</div>
+                {session.tools.length > 5 && (
+                  <input
+                    className="sharp-input compact"
+                    type="text"
+                    value={toolFilter}
+                    onChange={(e) => setToolFilter(e.target.value)}
+                    placeholder="Filter tools..."
+                    aria-label="Filter tools"
+                    spellCheck={false}
+                  />
+                )}
+
+                {filteredTools.length === 0 ? (
+                  <div className="empty-state">No tools found.</div>
                 ) : (
-                  <div className="item-list">
-                    {session.tools.map((tool) => (
+                  <div className="item-list scrollable">
+                    {filteredTools.map((tool) => (
                       <button
                         key={tool.name}
                         type="button"
@@ -244,6 +373,21 @@ export default function App() {
 
                 {selectedTool && (
                   <div className="runner-box">
+                    <div className="runner-head">
+                      <span className="item-name">{selectedTool.name}</span>
+                      <button
+                        type="button"
+                        className="inline-btn"
+                        onClick={() => setShowSchema((s) => !s)}
+                      >
+                        {showSchema ? 'Hide Schema' : 'Schema'}
+                      </button>
+                    </div>
+                    {showSchema && (
+                      <pre className="sharp-pre schema-pre">
+                        {JSON.stringify(selectedTool.inputSchema ?? {}, null, 2)}
+                      </pre>
+                    )}
                     <textarea
                       className="sharp-textarea"
                       value={toolArgs}
@@ -266,17 +410,18 @@ export default function App() {
 
             {activeTab === 'resources' && (
               <>
-                {session.resources.length === 0 ? (
+                {session.resources.length === 0 &&
+                session.resourceTemplates.length === 0 ? (
                   <div className="empty-state">No resources exposed.</div>
                 ) : (
-                  <div className="item-list">
-                    {session.resources.map((resource) => (
+                  <div className="item-list scrollable">
+                    {session.resources.map((resource: Resource) => (
                       <button
                         key={resource.uri}
                         type="button"
                         className="item-btn"
                         disabled={running}
-                        onClick={() => handleReadResource(resource)}
+                        onClick={() => handleReadResource(resource.uri)}
                       >
                         <span className="item-name">{resource.uri}</span>
                         {resource.name && (
@@ -284,8 +429,41 @@ export default function App() {
                         )}
                       </button>
                     ))}
+                    {session.resourceTemplates.map((tpl) => (
+                      <button
+                        key={tpl.uriTemplate}
+                        type="button"
+                        className="item-btn"
+                        onClick={() => setCustomResourceUri(tpl.uriTemplate)}
+                      >
+                        <span className="item-name">{tpl.uriTemplate}</span>
+                        {tpl.description && (
+                          <span className="item-desc">{tpl.description}</span>
+                        )}
+                      </button>
+                    ))}
                   </div>
                 )}
+
+                <div className="runner-box">
+                  <input
+                    className="sharp-input compact"
+                    type="text"
+                    value={customResourceUri}
+                    onChange={(e) => setCustomResourceUri(e.target.value)}
+                    placeholder="Resource URI"
+                    aria-label="Resource URI"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    className="sharp-button"
+                    disabled={running || !customResourceUri.trim()}
+                    onClick={() => handleReadResource(customResourceUri)}
+                  >
+                    {running ? 'Reading...' : 'Read Resource'}
+                  </button>
+                </div>
               </>
             )}
 
@@ -294,14 +472,15 @@ export default function App() {
                 {session.prompts.length === 0 ? (
                   <div className="empty-state">No prompts exposed.</div>
                 ) : (
-                  <div className="item-list">
+                  <div className="item-list scrollable">
                     {session.prompts.map((prompt) => (
                       <button
                         key={prompt.name}
                         type="button"
-                        className="item-btn"
-                        disabled={running}
-                        onClick={() => handleGetPrompt(prompt)}
+                        className={`item-btn${
+                          selectedPrompt?.name === prompt.name ? ' selected' : ''
+                        }`}
+                        onClick={() => handleSelectPrompt(prompt)}
                       >
                         <span className="item-name">{prompt.name}</span>
                         {prompt.description && (
@@ -313,10 +492,34 @@ export default function App() {
                     ))}
                   </div>
                 )}
+
+                {selectedPrompt && (
+                  <div className="runner-box">
+                    <textarea
+                      className="sharp-textarea"
+                      value={promptArgs}
+                      onChange={(e) => setPromptArgs(e.target.value)}
+                      aria-label="Prompt arguments JSON"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="sharp-button"
+                      disabled={running}
+                      onClick={handleGetPrompt}
+                    >
+                      {running ? 'Loading...' : `Get ${selectedPrompt.name}`}
+                    </button>
+                  </div>
+                )}
               </>
             )}
 
-            {output && <pre className="sharp-pre">{output}</pre>}
+            {output && (
+              <pre className={`sharp-pre${outputIsError ? ' is-error' : ''}`}>
+                {output}
+              </pre>
+            )}
           </div>
         </section>
       )}
